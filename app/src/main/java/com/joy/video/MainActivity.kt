@@ -594,7 +594,7 @@ class MainActivity : Activity() {
     private fun confirmDelete(item: VideoItem) {
         AlertDialog.Builder(this)
             .setTitle("Delete Video?")
-            .setMessage("Delete "${item.displayName}" permanently?")
+            .setMessage("Delete '${item.displayName}' permanently?")
             .setPositiveButton("Delete") { _, _ -> performDelete(item) }
             .setNegativeButton("Cancel", null)
             .show()

@@ -1,0 +1,854 @@
+package com.joy.video
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.OpenableColumns
+import android.text.TextUtils
+import android.util.Rational
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.abs
+
+class PlayerActivity : Activity(), SurfaceHolder.Callback {
+
+    private companion object {
+        const val SCALE_FIT = 0
+        const val SCALE_FILL = 1
+        const val SCALE_ZOOM = 2
+    }
+
+    private var uris: Array<String> = emptyArray()
+    private var titles: Array<String> = emptyArray()
+    private var currentIndex = 0
+    private var externalUri: Uri? = null
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var surfaceReady = false
+    private var videoWidth = 16
+    private var videoHeight = 9
+    private var scaleMode = SCALE_FIT
+    private var manualZoom = 1.0f
+    private var playbackSpeed = 1.0f
+    private var isLocked = false
+    private var controlsVisible = true
+    private var isSeeking = false
+    private var bgAudioMode = false
+
+    private var sleepEndTimeMs = 0L
+    private var sleepAfterCurrent = false
+
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var titleView: TextView
+    private lateinit var bgAudioBtn: TextView
+    private lateinit var sleepBtn: TextView
+    private lateinit var unlockBtn: TextView
+    private lateinit var hudView: TextView
+    private lateinit var timeCurrentView: TextView
+    private lateinit var timeTotalView: TextView
+    private lateinit var seekBar: SeekBar
+    private lateinit var playPauseBtn: TextView
+    private lateinit var speedBtn: TextView
+    private lateinit var scaleBtn: TextView
+
+    private lateinit var audioManager: AudioManager
+    private lateinit var gestureDetector: GestureDetector
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val progressTask = object : Runnable {
+        override fun run() {
+            updateProgressUi()
+            checkSleepTimer()
+            handler.postDelayed(this, 400L)
+        }
+    }
+    private val hideControlsTask = Runnable { setControlsVisible(false) }
+    private val hideHudTask = Runnable { hudView.visibility = View.GONE }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        BgAudioService.onToggleFromNotif = {
+            runOnUiThread { togglePlayPause() }
+        }
+        BgAudioService.onStopFromNotif = {
+            runOnUiThread {
+                bgAudioMode = false
+                bgAudioBtn.background = ThemeHelper.roundRect(Color.parseColor("#33FFFFFF"), d(12).toFloat())
+                mediaPlayer?.let {
+                    if (it.isPlaying) {
+                        it.pause()
+                        playPauseBtn.text = "▶"
+                    }
+                }
+                saveCurrentResume()
+            }
+        }
+
+        parseIntent(intent)
+        buildPlayerUi()
+        setupGestures()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        saveCurrentResume()
+        parseIntent(intent)
+        if (surfaceReady) {
+            startPlayback()
+        }
+    }
+
+    private fun parseIntent(i: Intent) {
+        if (Intent.ACTION_VIEW == i.action && i.data != null) {
+            externalUri = i.data
+            uris = arrayOf(i.data.toString())
+            titles = arrayOf(resolveDisplayName(i.data!!))
+            currentIndex = 0
+        } else {
+            externalUri = null
+            uris = i.getStringArrayExtra("uris") ?: emptyArray()
+            titles = i.getStringArrayExtra("titles") ?: emptyArray()
+            currentIndex = i.getIntExtra("index", 0).coerceIn(0, (uris.size - 1).coerceAtLeast(0))
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return uri.lastPathSegment ?: "Video"
+    }
+
+    private fun d(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildPlayerUi() {
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+
+        surfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            holder.addCallback(this@PlayerActivity)
+        }
+        rootFrame.addView(surfaceView)
+
+        hudView = TextView(this).apply {
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(d(20), d(12), d(20), d(12))
+            background = ThemeHelper.roundRect(Color.parseColor("#B3000000"), d(18).toFloat())
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        rootFrame.addView(hudView)
+
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(d(12), d(14), d(12), d(14))
+            setBackgroundColor(Color.parseColor("#99000000"))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+
+        fun topIcon(label: String, onClick: (View) -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(d(9), d(6), d(9), d(6))
+                background = ThemeHelper.roundRect(Color.parseColor("#33FFFFFF"), d(12).toFloat())
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.setMargins(d(5), 0, 0, 0)
+                layoutParams = lp
+                setOnClickListener(onClick)
+            }
+        }
+
+        val backBtn = TextView(this).apply {
+            text = "←"
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(d(10), d(4), d(12), d(4))
+            setOnClickListener { finish() }
+        }
+        titleView = TextView(this).apply {
+            text = titles.getOrNull(currentIndex) ?: "Video"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        bgAudioBtn = topIcon("🎧") { toggleBgAudioMode() }
+        sleepBtn = topIcon("🌙") { showSleepDialog() }
+        val pipBtn = topIcon("⧉") { enterPipMode() }
+        val rotateBtn = topIcon("🔄") { toggleOrientation() }
+
+        topBar.addView(backBtn)
+        topBar.addView(titleView)
+        topBar.addView(bgAudioBtn)
+        topBar.addView(sleepBtn)
+        topBar.addView(pipBtn)
+        topBar.addView(rotateBtn)
+        rootFrame.addView(topBar)
+
+        bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(10), d(14), d(14))
+            setBackgroundColor(Color.parseColor("#A6000000"))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        }
+
+        val seekRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        timeCurrentView = TextView(this).apply {
+            text = "00:00"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+        }
+        seekBar = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        timeCurrentView.text = VideoRepo.formatDuration(progress.toLong())
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    isSeeking = true
+                    handler.removeCallbacks(hideControlsTask)
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    isSeeking = false
+                    mediaPlayer?.seekTo(sb?.progress ?: 0)
+                    scheduleHideControls()
+                }
+            })
+        }
+        timeTotalView = TextView(this).apply {
+            text = "00:00"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+        }
+        seekRow.addView(timeCurrentView)
+        seekRow.addView(seekBar)
+        seekRow.addView(timeTotalView)
+        bottomBar.addView(seekRow)
+
+        val ctrlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, d(8), 0, 0)
+        }
+
+        fun ctrlPill(label: String, textSp: Float = 13f, onClick: (View) -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = textSp
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(d(10), d(7), d(10), d(7))
+                background = ThemeHelper.roundRect(Color.parseColor("#2EFFFFFF"), d(12).toFloat())
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                lp.setMargins(d(4), 0, d(4), 0)
+                layoutParams = lp
+                setOnClickListener {
+                    scheduleHideControls()
+                    onClick(it)
+                }
+            }
+        }
+
+        val lockBtn = ctrlPill("🔒", 15f) {
+            isLocked = true
+            setControlsVisible(false)
+            unlockBtn.visibility = View.VISIBLE
+            showHud("🔒 Screen Locked")
+        }
+        val prevBtn = ctrlPill("⏮", 15f) { switchVideo(-1) }
+        val rewBtn = ctrlPill("-10s", 12f) { seekBy(-10_000) }
+        playPauseBtn = ctrlPill("⏸", 17f) { togglePlayPause() }
+        val fwdBtn = ctrlPill("+10s", 12f) { seekBy(10_000) }
+        val nextBtn = ctrlPill("⏭", 15f) { switchVideo(1) }
+        speedBtn = ctrlPill("1.0x", 12f) { showSpeedMenu(it) }
+        scaleBtn = ctrlPill("Fit", 12f) { cycleScaleMode() }
+
+        ctrlRow.addView(lockBtn)
+        ctrlRow.addView(prevBtn)
+        ctrlRow.addView(rewBtn)
+        ctrlRow.addView(playPauseBtn)
+        ctrlRow.addView(fwdBtn)
+        ctrlRow.addView(nextBtn)
+        ctrlRow.addView(speedBtn)
+        ctrlRow.addView(scaleBtn)
+        bottomBar.addView(ctrlRow)
+        rootFrame.addView(bottomBar)
+
+        unlockBtn = TextView(this).apply {
+            text = "🔓 Unlock"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(d(16), d(10), d(16), d(10))
+            background = ThemeHelper.roundRect(Color.parseColor("#B3000000"), d(16).toFloat())
+            visibility = View.GONE
+            val lp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            )
+            lp.setMargins(0, 0, 0, d(28))
+            layoutParams = lp
+            setOnClickListener {
+                isLocked = false
+                visibility = View.GONE
+                setControlsVisible(true)
+                showHud("🔓 Unlocked")
+            }
+        }
+        rootFrame.addView(unlockBtn)
+
+        setContentView(rootFrame)
+    }
+
+    private fun setupGestures() {
+        var swipeMode = 0
+        var startVol = 0
+        var startBright = 0.5f
+
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (isLocked) return false
+                manualZoom = (manualZoom * detector.scaleFactor).coerceIn(1.0f, 3.0f)
+                scaleMode = SCALE_ZOOM
+                scaleBtn.text = "Zoom"
+                applyVideoScale()
+                showHud(String.format("🔍 %.1fx", manualZoom))
+                return true
+            }
+        })
+
+        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (isLocked) {
+                    unlockBtn.visibility = if (unlockBtn.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                } else {
+                    setControlsVisible(!controlsVisible)
+                }
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (isLocked) return false
+                val w = rootFrame.width.coerceAtLeast(1)
+                if (e.x < w * 0.4f) {
+                    seekBy(-10_000)
+                    showHud("⏪ -10s")
+                } else if (e.x > w * 0.6f) {
+                    seekBy(10_000)
+                    showHud("+10s ⏩")
+                } else {
+                    togglePlayPause()
+                }
+                return true
+            }
+
+            override fun onDown(e: MotionEvent): Boolean {
+                swipeMode = 0
+                startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val b = window.attributes.screenBrightness
+                startBright = if (b < 0f) 0.5f else b
+                return true
+            }
+
+            override fun onScroll(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                distanceX: Float,
+                distanceY: Float
+            ): Boolean {
+                if (isLocked || e1 == null || scaleDetector.isInProgress) return false
+                val dy = e1.y - e2.y
+                val dx = e2.x - e1.x
+                if (swipeMode == 0 && abs(dy) > 25 && abs(dy) > abs(dx)) {
+                    swipeMode = if (e1.x < rootFrame.width / 2f) 1 else 2
+                }
+                val h = rootFrame.height.coerceAtLeast(1)
+                if (swipeMode == 1) {
+                    val nextB = (startBright + (dy / (h * 0.65f))).coerceIn(0.02f, 1.0f)
+                    val lp = window.attributes
+                    lp.screenBrightness = nextB
+                    window.attributes = lp
+                    showHud("☀️ ${(nextB * 100).toInt()}%")
+                    return true
+                } else if (swipeMode == 2) {
+                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val delta = ((dy / (h * 0.65f)) * maxVol).toInt()
+                    val nextVol = (startVol + delta).coerceIn(0, maxVol)
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                    val pct = (nextVol * 100) / maxVol
+                    showHud("🔊 $pct%")
+                    return true
+                }
+                return false
+            }
+        })
+
+        rootFrame.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            true
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceReady = true
+        if (mediaPlayer == null) {
+            startPlayback()
+        } else {
+            mediaPlayer?.setDisplay(holder)
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        applyVideoScale()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
+        mediaPlayer?.setDisplay(null)
+    }
+
+    private fun startPlayback() {
+        val uriStr = uris.getOrNull(currentIndex) ?: return
+        val uri = Uri.parse(uriStr)
+        titleView.text = titles.getOrNull(currentIndex) ?: "Video"
+        releasePlayer()
+
+        try {
+            val mp = MediaPlayer()
+            mp.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build()
+            )
+            mp.setDataSource(this, uri)
+            if (surfaceReady) {
+                mp.setDisplay(surfaceView.holder)
+            }
+            mp.setOnVideoSizeChangedListener { _, w, h ->
+                if (w > 0 && h > 0) {
+                    videoWidth = w
+                    videoHeight = h
+                    applyVideoScale()
+                }
+            }
+            mp.setOnPreparedListener { player ->
+                val dur = player.duration.coerceAtLeast(0)
+                seekBar.max = dur
+                timeTotalView.text = VideoRepo.formatDuration(dur.toLong())
+
+                val saved = VideoStore.getResumePos(this, uriStr)
+                if (saved in 2000L until (dur - 2000L)) {
+                    player.seekTo(saved.toInt())
+                    showHud("Resumed ${VideoRepo.formatDuration(saved)}")
+                }
+                applySpeed(player)
+                player.start()
+                playPauseBtn.text = "⏸"
+                handler.post(progressTask)
+                scheduleHideControls()
+                syncBgService()
+            }
+            mp.setOnCompletionListener {
+                VideoStore.saveResumePos(this, uriStr, 0L, 0L)
+                if (sleepAfterCurrent) {
+                    sleepAfterCurrent = false
+                    finish()
+                } else if (currentIndex + 1 < uris.size) {
+                    switchVideo(1)
+                } else {
+                    playPauseBtn.text = "▶"
+                    setControlsVisible(true)
+                    syncBgService()
+                }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                Toast.makeText(this, "Cannot play this video format", Toast.LENGTH_SHORT).show()
+                true
+            }
+            mp.prepareAsync()
+            mediaPlayer = mp
+        } catch (_: Exception) {
+            Toast.makeText(this, "Failed to open video", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleBgAudioMode() {
+        bgAudioMode = !bgAudioMode
+        bgAudioBtn.background = ThemeHelper.roundRect(
+            if (bgAudioMode) Color.parseColor("#4F46E5") else Color.parseColor("#33FFFFFF"),
+            d(12).toFloat()
+        )
+        showHud(if (bgAudioMode) "🎧 Background Audio ON" else "🎧 Background Audio OFF")
+        syncBgService()
+    }
+
+    private fun syncBgService() {
+        if (bgAudioMode) {
+            val i = Intent(this, BgAudioService::class.java).apply {
+                putExtra("title", titles.getOrNull(currentIndex) ?: "Video")
+                putExtra("playing", mediaPlayer?.isPlaying == true)
+            }
+            startForegroundService(i)
+        } else {
+            stopService(Intent(this, BgAudioService::class.java))
+        }
+    }
+
+    private fun applyVideoScale() {
+        val rw = rootFrame.width
+        val rh = rootFrame.height
+        if (rw <= 0 || rh <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+
+        val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+        val screenRatio = rw.toFloat() / rh.toFloat()
+
+        var targetW = rw
+        var targetH = rh
+
+        when (scaleMode) {
+            SCALE_FIT -> {
+                if (videoRatio > screenRatio) {
+                    targetW = rw
+                    targetH = (rw / videoRatio).toInt()
+                } else {
+                    targetH = rh
+                    targetW = (rh * videoRatio).toInt()
+                }
+                surfaceView.scaleX = 1f
+                surfaceView.scaleY = 1f
+            }
+            SCALE_FILL -> {
+                if (videoRatio > screenRatio) {
+                    targetH = rh
+                    targetW = (rh * videoRatio).toInt()
+                } else {
+                    targetW = rw
+                    targetH = (rw / videoRatio).toInt()
+                }
+                surfaceView.scaleX = 1f
+                surfaceView.scaleY = 1f
+            }
+            SCALE_ZOOM -> {
+                if (videoRatio > screenRatio) {
+                    targetW = rw
+                    targetH = (rw / videoRatio).toInt()
+                } else {
+                    targetH = rh
+                    targetW = (rh * videoRatio).toInt()
+                }
+                surfaceView.scaleX = manualZoom
+                surfaceView.scaleY = manualZoom
+            }
+        }
+
+        val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+        lp.width = targetW
+        lp.height = targetH
+        lp.gravity = Gravity.CENTER
+        surfaceView.layoutParams = lp
+    }
+
+    private fun cycleScaleMode() {
+        scaleMode = (scaleMode + 1) % 3
+        if (scaleMode == SCALE_ZOOM && manualZoom <= 1.05f) {
+            manualZoom = 1.35f
+        } else if (scaleMode != SCALE_ZOOM) {
+            manualZoom = 1.0f
+        }
+        val label = when (scaleMode) {
+            SCALE_FIT -> "Fit"
+            SCALE_FILL -> "Fill"
+            else -> "Zoom"
+        }
+        scaleBtn.text = label
+        applyVideoScale()
+        showHud("Screen: $label")
+    }
+
+    private fun togglePlayPause() {
+        val mp = mediaPlayer ?: return
+        if (mp.isPlaying) {
+            mp.pause()
+            playPauseBtn.text = "▶"
+            saveCurrentResume()
+        } else {
+            mp.start()
+            playPauseBtn.text = "⏸"
+        }
+        syncBgService()
+    }
+
+    private fun seekBy(deltaMs: Int) {
+        val mp = mediaPlayer ?: return
+        val next = (mp.currentPosition + deltaMs).coerceIn(0, mp.duration.coerceAtLeast(0))
+        mp.seekTo(next)
+        updateProgressUi()
+    }
+
+    private fun switchVideo(step: Int) {
+        if (uris.size <= 1) return
+        val nextIdx = currentIndex + step
+        if (nextIdx !in uris.indices) {
+            Toast.makeText(this, if (step > 0) "Last video" else "First video", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveCurrentResume()
+        currentIndex = nextIdx
+        startPlayback()
+    }
+
+    private fun showSpeedMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        speeds.forEachIndexed { idx, sp ->
+            menu.menu.add(0, idx, idx, "${sp}x")
+        }
+        menu.setOnMenuItemClickListener { item ->
+            playbackSpeed = speeds[item.itemId]
+            speedBtn.text = "${playbackSpeed}x"
+            mediaPlayer?.let { applySpeed(it) }
+            true
+        }
+        menu.show()
+    }
+
+    private fun applySpeed(mp: MediaPlayer) {
+        try {
+            mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toggleOrientation() {
+        val current = resources.configuration.orientation
+        requestedOrientation = if (current == Configuration.ORIENTATION_LANDSCAPE) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handler.postDelayed({ applyVideoScale() }, 80L)
+    }
+
+    private fun enterPipMode() {
+        try {
+            val ratio = Rational(videoWidth.coerceAtLeast(1), videoHeight.coerceAtLeast(1))
+            val params = PictureInPictureParams.Builder().setAspectRatio(ratio).build()
+            enterPictureInPictureMode(params)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            topBar.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            unlockBtn.visibility = View.GONE
+        } else {
+            setControlsVisible(true)
+        }
+        handler.postDelayed({ applyVideoScale() }, 80L)
+    }
+
+    private fun showSleepDialog() {
+        val options = arrayOf("Off", "15 Minutes", "30 Minutes", "45 Minutes", "60 Minutes", "End of Current Video")
+        AlertDialog.Builder(this)
+            .setTitle("🌙 Sleep Timer")
+            .setItems(options) { _, idx ->
+                sleepAfterCurrent = false
+                sleepEndTimeMs = when (idx) {
+                    1 -> System.currentTimeMillis() + 15 * 60_000L
+                    2 -> System.currentTimeMillis() + 30 * 60_000L
+                    3 -> System.currentTimeMillis() + 45 * 60_000L
+                    4 -> System.currentTimeMillis() + 60 * 60_000L
+                    5 -> {
+                        sleepAfterCurrent = true
+                        0L
+                    }
+                    else -> 0L
+                }
+                sleepBtn.text = if (idx == 0) "🌙" else "🌙 On"
+                Toast.makeText(this, "Sleep timer: ${options[idx]}", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun checkSleepTimer() {
+        if (sleepEndTimeMs > 0L && System.currentTimeMillis() >= sleepEndTimeMs) {
+            sleepEndTimeMs = 0L
+            sleepBtn.text = "🌙"
+            mediaPlayer?.pause()
+            playPauseBtn.text = "▶"
+            saveCurrentResume()
+            syncBgService()
+            finish()
+        }
+    }
+
+    private fun updateProgressUi() {
+        val mp = mediaPlayer ?: return
+        try {
+            if (!isSeeking) {
+                val pos = mp.currentPosition
+                seekBar.progress = pos
+                timeCurrentView.text = VideoRepo.formatDuration(pos.toLong())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        controlsVisible = visible
+        val v = if (visible && !isLocked) View.VISIBLE else View.GONE
+        topBar.visibility = v
+        bottomBar.visibility = v
+        if (visible && !isLocked) {
+            scheduleHideControls()
+        } else {
+            handler.removeCallbacks(hideControlsTask)
+        }
+    }
+
+    private fun scheduleHideControls() {
+        handler.removeCallbacks(hideControlsTask)
+        handler.postDelayed(hideControlsTask, 3500L)
+    }
+
+    private fun showHud(msg: String) {
+        hudView.text = msg
+        hudView.visibility = View.VISIBLE
+        handler.removeCallbacks(hideHudTask)
+        handler.postDelayed(hideHudTask, 900L)
+    }
+
+    private fun saveCurrentResume() {
+        val uriStr = uris.getOrNull(currentIndex) ?: return
+        val mp = mediaPlayer ?: return
+        try {
+            VideoStore.saveResumePos(this, uriStr, mp.currentPosition.toLong(), mp.duration.toLong())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releasePlayer() {
+        handler.removeCallbacks(progressTask)
+        mediaPlayer?.let {
+            try {
+                it.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                it.release()
+            } catch (_: Exception) {
+            }
+        }
+        mediaPlayer = null
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveCurrentResume()
+        if (!isInPictureInPictureMode && !bgAudioMode) {
+            mediaPlayer?.let {
+                if (it.isPlaying) {
+                    it.pause()
+                    playPauseBtn.text = "▶"
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        saveCurrentResume()
+        BgAudioService.onToggleFromNotif = null
+        BgAudioService.onStopFromNotif = null
+        stopService(Intent(this, BgAudioService::class.java))
+        handler.removeCallbacksAndMessages(null)
+        releasePlayer()
+    }
+}

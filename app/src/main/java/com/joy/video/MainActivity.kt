@@ -508,7 +508,8 @@ class MainActivity : Activity() {
         menu.menu.add(0, 3, 3, "Rename Video")
         menu.menu.add(0, 4, 4, "Share Video")
         menu.menu.add(0, 5, 5, "Hide Folder (${item.folderName})")
-        menu.menu.add(0, 6, 6, "Delete Video")
+        menu.menu.add(0, 7, 6, "Extract Audio (Music)")
+        menu.menu.add(0, 6, 7, "Delete Video")
         menu.setOnMenuItemClickListener { m ->
             when (m.itemId) {
                 1 -> playVideo(idx)
@@ -529,6 +530,19 @@ class MainActivity : Activity() {
                     VideoStore.hideFolder(this, item.folderPath)
                     Toast.makeText(this, "Folder hidden: ${item.folderName}", Toast.LENGTH_SHORT).show()
                     applyFilters()
+                }
+                7 -> {
+                    Toast.makeText(this, "Extracting audio...", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        val saved = AudioExtractor.extractToMusic(this, item.uri, item.displayName)
+                        runOnUiThread {
+                            if (saved != null) {
+                                Toast.makeText(this, "Saved to Music: $saved", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(this, "Could not extract audio", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }.start()
                 }
                 6 -> confirmDelete(item)
             }

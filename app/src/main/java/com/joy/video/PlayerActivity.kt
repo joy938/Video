@@ -43,7 +43,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         const val SCALE_FIT = 0
         const val SCALE_FILL = 1
         const val SCALE_ZOOM = 2
+        const val REQ_SRT = 505
     }
+
+    private data class SrtCue(val startMs: Long, val endMs: Long, val text: String)
 
     private var uris: Array<String> = emptyArray()
     private var titles: Array<String> = emptyArray()
@@ -80,6 +83,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var playPauseBtn: TextView
     private lateinit var speedBtn: TextView
     private lateinit var scaleBtn: TextView
+    private lateinit var subBtn: TextView
+    private lateinit var subtitleView: TextView
+    private var srtCues: List<SrtCue> = emptyList()
+    private var subTextSp = 16f
 
     private lateinit var audioManager: AudioManager
     private lateinit var gestureDetector: GestureDetector
@@ -89,6 +96,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private val progressTask = object : Runnable {
         override fun run() {
             updateProgressUi()
+            updateSubtitleUi()
             checkSleepTimer()
             handler.postDelayed(this, 400L)
         }
@@ -193,6 +201,24 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(hudView)
 
+        subtitleView = TextView(this).apply {
+            textSize = subTextSp
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(d(12), d(6), d(12), d(6))
+            background = ThemeHelper.roundRect(Color.parseColor("#A6000000"), d(10).toFloat())
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            val lp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            )
+            lp.setMargins(d(20), 0, d(20), d(90))
+            layoutParams = lp
+        }
+        rootFrame.addView(subtitleView)
+
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -238,6 +264,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        subBtn = topIcon("💬") { showSubtitleMenu() }
         bgAudioBtn = topIcon("🎧") { toggleBgAudioMode() }
         sleepBtn = topIcon("🌙") { showSleepDialog() }
         val pipBtn = topIcon("⧉") { enterPipMode() }
@@ -245,6 +272,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
         topBar.addView(backBtn)
         topBar.addView(titleView)
+        topBar.addView(subBtn)
         topBar.addView(bgAudioBtn)
         topBar.addView(sleepBtn)
         topBar.addView(pipBtn)
@@ -827,6 +855,95 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         mediaPlayer = null
+    }
+
+
+    private fun showSubtitleMenu() {
+        val opts = ArrayList<String>()
+        opts.add("Load Subtitle (.srt)")
+        opts.add("Size: Small (14sp)")
+        opts.add("Size: Medium (17sp)")
+        opts.add("Size: Large (21sp)")
+        if (srtCues.isNotEmpty()) opts.add("Clear Subtitle")
+
+        AlertDialog.Builder(this)
+            .setTitle("Subtitles")
+            .setItems(opts.toTypedArray()) { _, which ->
+                when (opts[which]) {
+                    "Load Subtitle (.srt)" -> {
+                        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        startActivityForResult(i, REQ_SRT)
+                    }
+                    "Size: Small (14sp)" -> { subTextSp = 14f; subtitleView.textSize = subTextSp }
+                    "Size: Medium (17sp)" -> { subTextSp = 17f; subtitleView.textSize = subTextSp }
+                    "Size: Large (21sp)" -> { subTextSp = 21f; subtitleView.textSize = subTextSp }
+                    "Clear Subtitle" -> {
+                        srtCues = emptyList()
+                        subtitleView.visibility = View.GONE
+                    }
+                }
+            }
+            .show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SRT && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                val parsed = parseSrt(raw)
+                if (parsed.isNotEmpty()) {
+                    srtCues = parsed
+                    Toast.makeText(this, "Loaded ${parsed.size} subtitle lines", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "No valid .srt cues found", Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: Exception) {
+                Toast.makeText(this, "Could not read subtitle file", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun parseSrt(raw: String): List<SrtCue> {
+        val list = ArrayList<SrtCue>()
+        val blocks = raw.replace("\r\n", "\n").replace("\r", "\n").trim().split(Regex("\n\n+"))
+        val timeRe = Regex("""(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})""")
+        for (b in blocks) {
+            val lines = b.lines().filter { it.isNotBlank() }
+            if (lines.size < 2) continue
+            val timeLineIdx = lines.indexOfFirst { timeRe.containsMatchIn(it) }
+            if (timeLineIdx < 0) continue
+            val m = timeRe.find(lines[timeLineIdx]) ?: continue
+            val sMs = toMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
+            val eMs = toMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
+            val txt = lines.drop(timeLineIdx + 1).joinToString("\n").replace(Regex("<[^>]+>"), "").trim()
+            if (txt.isNotEmpty()) list.add(SrtCue(sMs, eMs, txt))
+        }
+        return list
+    }
+
+    private fun toMs(h: String, m: String, s: String, ms: String): Long =
+        h.toLong() * 3600000L + m.toLong() * 60000L + s.toLong() * 1000L + ms.toLong()
+
+    private fun updateSubtitleUi() {
+        if (srtCues.isEmpty()) {
+            if (subtitleView.visibility != View.GONE) subtitleView.visibility = View.GONE
+            return
+        }
+        val pos = try { mediaPlayer?.currentPosition?.toLong() ?: -1L } catch (_: Exception) { -1L }
+        if (pos < 0L) return
+        val cue = srtCues.firstOrNull { pos in it.startMs..it.endMs }
+        if (cue != null) {
+            subtitleView.text = cue.text
+            if (subtitleView.visibility != View.VISIBLE) subtitleView.visibility = View.VISIBLE
+        } else {
+            if (subtitleView.visibility != View.GONE) subtitleView.visibility = View.GONE
+        }
     }
 
     override fun onPause() {

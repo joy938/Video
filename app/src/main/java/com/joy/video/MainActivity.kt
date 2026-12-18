@@ -508,7 +508,8 @@ class MainActivity : Activity() {
         menu.menu.add(0, 3, 3, "Rename Video")
         menu.menu.add(0, 4, 4, "Share Video")
         menu.menu.add(0, 5, 5, "Hide Folder (${item.folderName})")
-        menu.menu.add(0, 7, 6, "Extract Audio (Music)")
+        menu.menu.add(0, 8, 6, "File Details")
+        menu.menu.add(0, 7, 7, "Extract Audio (Music)")
         menu.menu.add(0, 6, 7, "Delete Video")
         menu.setOnMenuItemClickListener { m ->
             when (m.itemId) {
@@ -531,6 +532,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Folder hidden: ${item.folderName}", Toast.LENGTH_SHORT).show()
                     applyFilters()
                 }
+                8 -> showVideoDetails(item)
                 7 -> {
                     Toast.makeText(this, "Extracting audio...", Toast.LENGTH_SHORT).show()
                     Thread {
@@ -549,6 +551,44 @@ class MainActivity : Activity() {
             true
         }
         menu.show()
+    }
+
+    private fun showVideoDetails(item: VideoItem) {
+        Toast.makeText(this, "Reading details...", Toast.LENGTH_SHORT).show()
+        Thread {
+            var res = "Unknown"
+            var mime = "video/*"
+            var fps = ""
+            try {
+                val mmr = android.media.MediaMetadataRetriever()
+                mmr.setDataSource(this, item.uri)
+                val w = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                val h = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                if (!w.isNullOrEmpty() && !h.isNullOrEmpty()) res = "${w} × ${h}"
+                mime = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: mime
+                val frameRate = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                if (!frameRate.isNullOrEmpty()) fps = "$frameRate fps"
+                mmr.release()
+            } catch (_: Exception) {}
+
+            val msg = buildString {
+                append("নাম: ${item.displayName}\n")
+                append("ফোল্ডার: ${item.folderName}\n")
+                append("সাইজ: ${VideoRepo.formatSize(item.sizeBytes)}\n")
+                append("দৈর্ঘ্য: ${VideoRepo.formatDuration(item.durationMs)}\n")
+                append("রেজোলিউশন: $res\n")
+                append("ফরম্যাট: $mime")
+                if (fps.isNotEmpty()) append("\nFPS: $fps")
+                append("\nলোকেশন: ${item.folderPath}")
+            }
+            runOnUiThread {
+                AlertDialog.Builder(this)
+                    .setTitle("📄 File Details")
+                    .setMessage(msg)
+                    .setPositiveButton("বন্ধ", null)
+                    .show()
+            }
+        }.start()
     }
 
     private fun showRenameDialog(item: VideoItem) {
@@ -791,6 +831,25 @@ class MainActivity : Activity() {
             thumbBox.addView(durBadge)
 
             val resumePos = VideoStore.getResumePos(this@MainActivity, item.uri.toString())
+            val isNew = resumePos <= 0L && !VideoStore.isWatched(this@MainActivity, item.uri.toString())
+            if (isNew) {
+                val newBadge = TextView(this@MainActivity).apply {
+                    text = "NEW"
+                    textSize = 9f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(d(5), d(2), d(5), d(2))
+                    background = ThemeHelper.roundRect(Color.parseColor("#E11D48"), d(5).toFloat())
+                    val lp = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.START
+                    )
+                    lp.setMargins(d(5), d(5), 0, 0)
+                    layoutParams = lp
+                }
+                thumbBox.addView(newBadge)
+            }
             if (resumePos > 0 && item.durationMs > 0) {
                 val pct = ((resumePos * 100) / item.durationMs).toInt().coerceIn(2, 100)
                 val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {

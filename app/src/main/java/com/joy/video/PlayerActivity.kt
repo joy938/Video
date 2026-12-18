@@ -10,7 +10,14 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
+import android.content.IntentFilter
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
+import android.os.BatteryManager
+import android.os.Build
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
@@ -42,7 +49,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private companion object {
         const val SCALE_FIT = 0
         const val SCALE_FILL = 1
-        const val SCALE_ZOOM = 2
+        const val SCALE_16_9 = 2
+        const val SCALE_STRETCH = 3
+        const val SCALE_ZOOM = 4
         const val REQ_SRT = 505
     }
 
@@ -64,6 +73,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var controlsVisible = true
     private var isSeeking = false
     private var bgAudioMode = false
+    private var autoNextEnabled = true
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var boostLevel = 0 // 0=100%, 1=150%, 2=200%
+    private var isHolding2x = false
+    private var savedSpeedBeforeHold = 1.0f
 
     private var sleepEndTimeMs = 0L
     private var sleepAfterCurrent = false
@@ -84,6 +98,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var speedBtn: TextView
     private lateinit var scaleBtn: TextView
     private lateinit var subBtn: TextView
+    private lateinit var boostBtn: TextView
+    private lateinit var autoNextBtn: TextView
+    private lateinit var clockBatteryView: TextView
     private lateinit var subtitleView: TextView
     private var srtCues: List<SrtCue> = emptyList()
     private var subTextSp = 16f
@@ -107,6 +124,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        autoNextEnabled = VideoStore.isAutoNext(this)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         BgAudioService.onToggleFromNotif = {
@@ -204,7 +227,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         subtitleView = TextView(this).apply {
             textSize = subTextSp
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(VideoStore.getSubColor(this@PlayerActivity))
             setPadding(d(12), d(6), d(12), d(6))
             background = ThemeHelper.roundRect(Color.parseColor("#A6000000"), d(10).toFloat())
             gravity = Gravity.CENTER
@@ -270,8 +293,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val pipBtn = topIcon("⧉") { enterPipMode() }
         val rotateBtn = topIcon("🔄") { toggleOrientation() }
 
+        clockBatteryView = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0"))
+            gravity = Gravity.CENTER
+            setPadding(d(6), d(4), d(6), d(4))
+        }
         topBar.addView(backBtn)
         topBar.addView(titleView)
+        topBar.addView(clockBatteryView)
         topBar.addView(subBtn)
         topBar.addView(bgAudioBtn)
         topBar.addView(sleepBtn)
@@ -364,8 +395,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         playPauseBtn = ctrlPill("⏸", 17f) { togglePlayPause() }
         val fwdBtn = ctrlPill("+10s", 12f) { seekBy(10_000) }
         val nextBtn = ctrlPill("⏭", 15f) { switchVideo(1) }
-        speedBtn = ctrlPill("1.0x", 12f) { showSpeedMenu(it) }
-        scaleBtn = ctrlPill("Fit", 12f) { cycleScaleMode() }
+        speedBtn = ctrlPill("1.0x", 11.5f) { showSpeedMenu(it) }
+        boostBtn = ctrlPill("100%", 11f) { cycleVolumeBoost() }
+        autoNextBtn = ctrlPill(if (autoNextEnabled) "Auto" else "Off", 11f) { toggleAutoNext() }
+        scaleBtn = ctrlPill("Fit", 11.5f) { cycleScaleMode() }
 
         ctrlRow.addView(lockBtn)
         ctrlRow.addView(prevBtn)
@@ -374,6 +407,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         ctrlRow.addView(fwdBtn)
         ctrlRow.addView(nextBtn)
         ctrlRow.addView(speedBtn)
+        ctrlRow.addView(boostBtn)
+        ctrlRow.addView(autoNextBtn)
         ctrlRow.addView(scaleBtn)
         bottomBar.addView(ctrlRow)
         rootFrame.addView(bottomBar)
@@ -447,6 +482,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 return true
             }
 
+            override fun onLongPress(e: MotionEvent) {
+                if (isLocked || scaleDetector.isInProgress) return
+                val mp = mediaPlayer ?: return
+                if (!mp.isPlaying) return
+                isHolding2x = true
+                savedSpeedBeforeHold = playbackSpeed
+                try {
+                    mp.playbackParams = mp.playbackParams.setSpeed(2.0f)
+                } catch (_: Exception) {}
+                hudView.text = "⏩ 2.0x"
+                hudView.visibility = View.VISIBLE
+                handler.removeCallbacks(hideHudTask)
+            }
+
             override fun onDown(e: MotionEvent): Boolean {
                 swipeMode = 0
                 startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -491,6 +540,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         rootFrame.setOnTouchListener { _, event ->
             scaleDetector.onTouchEvent(event)
             gestureDetector.onTouchEvent(event)
+            if (isHolding2x && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                isHolding2x = false
+                mediaPlayer?.let {
+                    try { it.playbackParams = it.playbackParams.setSpeed(savedSpeedBeforeHold) } catch (_: Exception) {}
+                }
+                hudView.visibility = View.GONE
+            }
             true
         }
     }
@@ -516,6 +572,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun startPlayback() {
         val uriStr = uris.getOrNull(currentIndex) ?: return
         val uri = Uri.parse(uriStr)
+        VideoStore.markWatched(this, uriStr)
         titleView.text = titles.getOrNull(currentIndex) ?: "Video"
         releasePlayer()
 
@@ -549,8 +606,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     player.seekTo(saved.toInt())
                     showHud("Resumed ${VideoRepo.formatDuration(saved)}")
                 }
+                setupLoudnessEnhancer(player)
                 applySpeed(player)
                 player.start()
+                updateClockBattery()
                 playPauseBtn.text = "⏸"
                 handler.post(progressTask)
                 scheduleHideControls()
@@ -561,7 +620,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (sleepAfterCurrent) {
                     sleepAfterCurrent = false
                     finish()
-                } else if (currentIndex + 1 < uris.size) {
+                } else if (autoNextEnabled && currentIndex + 1 < uris.size) {
                     switchVideo(1)
                 } else {
                     playPauseBtn.text = "▶"
@@ -636,6 +695,24 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 surfaceView.scaleX = 1f
                 surfaceView.scaleY = 1f
             }
+            SCALE_16_9 -> {
+                val r169 = 16f / 9f
+                if (r169 > screenRatio) {
+                    targetW = rw
+                    targetH = (rw / r169).toInt()
+                } else {
+                    targetH = rh
+                    targetW = (rh * r169).toInt()
+                }
+                surfaceView.scaleX = 1f
+                surfaceView.scaleY = 1f
+            }
+            SCALE_STRETCH -> {
+                targetW = rw
+                targetH = rh
+                surfaceView.scaleX = 1f
+                surfaceView.scaleY = 1f
+            }
             SCALE_ZOOM -> {
                 if (videoRatio > screenRatio) {
                     targetW = rw
@@ -657,7 +734,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun cycleScaleMode() {
-        scaleMode = (scaleMode + 1) % 3
+        scaleMode = (scaleMode + 1) % 5
         if (scaleMode == SCALE_ZOOM && manualZoom <= 1.05f) {
             manualZoom = 1.35f
         } else if (scaleMode != SCALE_ZOOM) {
@@ -666,6 +743,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val label = when (scaleMode) {
             SCALE_FIT -> "Fit"
             SCALE_FILL -> "Fill"
+            SCALE_16_9 -> "16:9"
+            SCALE_STRETCH -> "Stretch"
             else -> "Zoom"
         }
         scaleBtn.text = label
@@ -703,6 +782,68 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         saveCurrentResume()
         currentIndex = nextIdx
         startPlayback()
+    }
+
+    private fun setupLoudnessEnhancer(mp: MediaPlayer) {
+        try {
+            loudnessEnhancer?.release()
+            loudnessEnhancer = LoudnessEnhancer(mp.audioSessionId).apply {
+                val gainMb = when (boostLevel) {
+                    1 -> 600
+                    2 -> 1200
+                    else -> 0
+                }
+                setTargetGain(gainMb)
+                enabled = boostLevel > 0
+            }
+        } catch (_: Exception) {
+            loudnessEnhancer = null
+        }
+    }
+
+    private fun cycleVolumeBoost() {
+        boostLevel = (boostLevel + 1) % 3
+        val label = when (boostLevel) {
+            1 -> "150%"
+            2 -> "200%"
+            else -> "100%"
+        }
+        boostBtn.text = label
+        try {
+            loudnessEnhancer?.let {
+                val gainMb = when (boostLevel) {
+                    1 -> 600
+                    2 -> 1200
+                    else -> 0
+                }
+                it.setTargetGain(gainMb)
+                it.enabled = boostLevel > 0
+            }
+        } catch (_: Exception) {}
+        showHud("🔊 Boost: $label")
+    }
+
+    private fun toggleAutoNext() {
+        autoNextEnabled = !autoNextEnabled
+        VideoStore.setAutoNext(this, autoNextEnabled)
+        autoNextBtn.text = if (autoNextEnabled) "Auto" else "Off"
+        showHud(if (autoNextEnabled) "⏭ Auto-Next ON" else "⏭ Auto-Next OFF")
+    }
+
+    private fun updateClockBattery() {
+        val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+        var pctStr = ""
+        try {
+            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) {
+                    pctStr = " • ${(level * 100) / scale}%"
+                }
+            }
+        } catch (_: Exception) {}
+        clockBatteryView.text = "$timeStr$pctStr"
     }
 
     private fun showSpeedMenu(anchor: View) {
@@ -815,6 +956,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         topBar.visibility = v
         bottomBar.visibility = v
         if (visible && !isLocked) {
+            updateClockBattery()
             scheduleHideControls()
         } else {
             handler.removeCallbacks(hideControlsTask)
@@ -844,6 +986,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun releasePlayer() {
         handler.removeCallbacks(progressTask)
+        try { loudnessEnhancer?.release() } catch (_: Exception) {}
+        loudnessEnhancer = null
         mediaPlayer?.let {
             try {
                 it.stop()
@@ -864,6 +1008,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         opts.add("Size: Small (14sp)")
         opts.add("Size: Medium (17sp)")
         opts.add("Size: Large (21sp)")
+        opts.add("Color: White")
+        opts.add("Color: Yellow")
+        opts.add("Color: Cyan")
         if (srtCues.isNotEmpty()) opts.add("Clear Subtitle")
 
         AlertDialog.Builder(this)
@@ -880,6 +1027,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     "Size: Small (14sp)" -> { subTextSp = 14f; subtitleView.textSize = subTextSp }
                     "Size: Medium (17sp)" -> { subTextSp = 17f; subtitleView.textSize = subTextSp }
                     "Size: Large (21sp)" -> { subTextSp = 21f; subtitleView.textSize = subTextSp }
+                    "Color: White" -> { VideoStore.setSubColor(this, Color.WHITE); subtitleView.setTextColor(Color.WHITE) }
+                    "Color: Yellow" -> { val c = Color.parseColor("#FDE047"); VideoStore.setSubColor(this, c); subtitleView.setTextColor(c) }
+                    "Color: Cyan" -> { val c = Color.parseColor("#67E8F9"); VideoStore.setSubColor(this, c); subtitleView.setTextColor(c) }
                     "Clear Subtitle" -> {
                         srtCues = emptyList()
                         subtitleView.visibility = View.GONE

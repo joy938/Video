@@ -24,12 +24,12 @@ object ThemeHelper {
         return if (isDark) {
             AppPalette(
                 isDark = true,
-                bg = Color.parseColor("#0B0F17"),
-                surface = Color.parseColor("#131A26"),
-                surfaceElevated = Color.parseColor("#1B2434"),
-                chipBg = Color.parseColor("#1A2232"),
-                chipActiveBg = Color.parseColor("#4F46E5"),
-                border = Color.parseColor("#253045"),
+                bg = Color.parseColor("#000000"),
+                surface = Color.parseColor("#0D1117"),
+                surfaceElevated = Color.parseColor("#161B22"),
+                chipBg = Color.parseColor("#161B22"),
+                chipActiveBg = Color.parseColor("#6366F1"),
+                border = Color.parseColor("#21262D"),
                 accent = Color.parseColor("#818CF8"),
                 accentSoft = Color.parseColor("#264F46E5"),
                 textPrimary = Color.parseColor("#F8FAFC"),

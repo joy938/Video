@@ -14,6 +14,9 @@ object VideoStore {
     private const val KEY_PIN_HASH = "security_pin_hash"
     private const val KEY_LOCK_ENABLED = "security_lock_enabled"
     private const val KEY_BIOMETRIC_ENABLED = "security_biometric_enabled"
+    private const val KEY_WATCHED = "watched_uris"
+    private const val KEY_AUTO_NEXT = "auto_next_enabled"
+    private const val KEY_SUB_COLOR = "subtitle_color_hex"
 
     const val SORT_DATE_DESC = 0
     const val SORT_NAME_ASC = 1
@@ -114,6 +117,29 @@ object VideoStore {
             .putBoolean(KEY_LOCK_ENABLED, false)
             .putBoolean(KEY_BIOMETRIC_ENABLED, false)
             .apply()
+    }
+
+    fun isWatched(ctx: Context, uriKey: String): Boolean =
+        (prefs(ctx).getStringSet(KEY_WATCHED, emptySet()) ?: emptySet()).contains(uriKey)
+
+    fun markWatched(ctx: Context, uriKey: String) {
+        val p = prefs(ctx)
+        val set = (p.getStringSet(KEY_WATCHED, emptySet()) ?: emptySet()).toMutableSet()
+        if (set.add(uriKey)) {
+            p.edit().putStringSet(KEY_WATCHED, set).apply()
+        }
+    }
+
+    fun isAutoNext(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTO_NEXT, true)
+
+    fun setAutoNext(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_AUTO_NEXT, enabled).apply()
+    }
+
+    fun getSubColor(ctx: Context): Int = prefs(ctx).getInt(KEY_SUB_COLOR, android.graphics.Color.WHITE)
+
+    fun setSubColor(ctx: Context, colorInt: Int) {
+        prefs(ctx).edit().putInt(KEY_SUB_COLOR, colorInt).apply()
     }
 
     private fun sha256(input: String): String {
